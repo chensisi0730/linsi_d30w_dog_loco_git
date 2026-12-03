@@ -233,3 +233,74 @@ class UnitreeActuatorCfg_W4010_25(UnitreeActuatorCfg):
     | gear_2 |                | ratio | 5
     """
     armature = 0.00425
+@configclass
+class UnitreeActuatorCfg_D30W(UnitreeActuatorCfg):
+    """Self-contained actuator + PD parameter set for the lingsi_d30w wheel-legged variant.
+
+    effort/velocity limits from the vendor URDF ``geesun_dog_urdf/geesun-dog/lingsi_d30w/urdf/
+    lingsi_d30w.urdf`` (project decision 2026-10-14: the URDF is the source of truth, NOT the
+    vendor sheet ``D30W关节电气参数.xlsx`` which rates the same motors at 120/40, 200/20,
+    14/65 output-side): hip/thigh 72 N*m / 27 rad/s, calf 136 N*m / 14 rad/s, wheel 20 N*m /
+    65 rad/s. The URDF gives max ratings but no torque-speed knee point, so X1 is placed at
+    half the max speed (full torque below X1, linear derating to X2) - conservative.
+    Defaults below = hip/thigh; the calf and wheel groups override X/Y at instance level in
+    unitree.py. Isolated from GO2/dog1 parameter sets.
+    """
+
+    # torque-speed curve (N*m, rad/s) - hip/thigh default (URDF effort=72, velocity=27)
+    X1 = 13.5
+    X2 = 27.0
+    Y1 = 72.0
+    Y2 = 72.0
+    # friction model (not specified by the vendor sheet)
+    Fs = 0.0
+    Fd = 0.0
+    Va = 0.01
+    # rotor inertia (not in the sheet)
+    armature = 0.0
+    # PD gains. VENDOR UPDATE 2026-10-14: KP = 200, KD = 5 on the leg joints (the sheet
+    # ``D30W关节电气参数.xlsx`` only rates the maxima KP<=500 / KD<=5; the vendor has now given
+    # the recommended operating point). NOTE these are the gains of the motor's ONBOARD
+    # 1 kHz servo (sheet: current-loop bandwidth 1000 Hz), while the sim applies the PD
+    # explicitly at dt = 5 ms. The explicit-PD discrete stability limit is KD*dt/J_eff < 2,
+    # and the 2026-10-13 measured matrix recorded blow-up for KD=5 (KP=500/KD=5 and
+    # KP=60/KD=5 both diverged) - KD, not KP, is the divergence driver. Verified on
+    # 2026-10-14 with scripts/geesun_dog/move_geesun_dog.py (see README "lingsi_d30w PD 参数"
+    # for the measured verdict of this exact pair); keep the sim value inside the verified
+    # stable band and treat the vendor pair as the hardware-side reference.
+    stiffness = 200.0
+    damping = 5.0
+    friction = 0.0
+
+
+@configclass
+class UnitreeActuatorCfg_GeesunDog(UnitreeActuatorCfg):
+    """Self-contained actuator + PD parameter set for the Geesun dog (dog1).
+
+    Isolation contract (2026-10-12): every field is declared explicitly here, so editing
+    GeesunDog parameters can never affect GO2/H1/G1 (and vice versa: editing Go2HV or the
+    shared UnitreeActuatorCfg base cannot change GeesunDog). The PD gains
+    (stiffness/damping/friction) live here too - unitree.py just passes joint names.
+
+    Values were originally derived by linear mass scaling from GO2 (whose parameters are the
+    verified ones): r = m_dog1 / m_go2 = 41.4172 kg (dog921.urdf link masses) / 15.0 kg
+    (GO2 spec) = 2.7611 -> Y1/Y2 = 20.2/23.4 x r, k/b/friction = 25/0.5/0.01 x r. Speed
+    limits X1/X2 are motor properties and stay at GO2's 13.5/30 rad/s. Replace with real
+    specs when available.
+    """
+
+    # torque-speed curve (N*m, rad/s)
+    X1 = 13.5
+    X2 = 30.0
+    Y1 = 55.8
+    Y2 = 64.6
+    # friction model
+    Fs = 0.0
+    Fd = 0.0
+    Va = 0.01
+    # rotor inertia (no real spec yet)
+    armature = 0.0
+    # PD gains (position servo)
+    stiffness = 69.0
+    damping = 1.38
+    friction = 0.028

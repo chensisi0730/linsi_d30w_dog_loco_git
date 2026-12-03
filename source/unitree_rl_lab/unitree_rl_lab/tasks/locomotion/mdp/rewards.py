@@ -67,12 +67,18 @@ def upward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("r
 def joint_position_penalty(
     env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, stand_still_scale: float, velocity_threshold: float
 ) -> torch.Tensor:
-    """Penalize joint position error from default on the articulation."""
+    """Penalize joint position error from default on the articulation.
+
+    .. note::
+        Only the joints configured in :attr:`asset_cfg.joint_ids` contribute to the term.
+    """
     # extract the used quantities (to enable type-hinting)
     asset: Articulation = env.scene[asset_cfg.name]
     cmd = torch.linalg.norm(env.command_manager.get_command("base_velocity"), dim=1)
     body_vel = torch.linalg.norm(asset.data.root_lin_vel_b[:, :2], dim=1)
-    reward = torch.linalg.norm((asset.data.joint_pos - asset.data.default_joint_pos), dim=1)
+    joint_pos = asset.data.joint_pos[:, asset_cfg.joint_ids]
+    default_joint_pos = asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    reward = torch.linalg.norm(joint_pos - default_joint_pos, dim=1)
     return torch.where(torch.logical_or(cmd > 0.0, body_vel > velocity_threshold), reward, stand_still_scale * reward)
 
 
@@ -126,6 +132,132 @@ def foot_clearance_reward(
     foot_velocity_tanh = torch.tanh(tanh_mult * torch.norm(asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2], dim=2))
     reward = foot_z_target_error * foot_velocity_tanh
     return torch.exp(-torch.sum(reward, dim=1) / std)
+
+
+def foot_clearance_air(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    sensor_cfg: SceneEntityCfg,
+    target_height: float,
+    std: float,
+    tanh_mult: float,
+    command_name: str = "base_velocity",
+    min_command_speed: float = 0.0,
+) -> torch.Tensor:
+    """P1 2026-10-21: like foot_clearance_reward but only while the foot is airborne.
+
+    Stock foot_clearance_reward pays 1.0 when feet are on the ground (tanh=0), so rolling
+    at wheel-radius height collects full reward and never lifts. Gating on current_air_time
+    makes the term pay only for real wheel lifts (stairs: clear the 0.23 m riser).
+
+    2026-10-23 P0-3: the air gate alone still pays out for lifting the legs **in place**
+    (measured +0.594 per episode with the wheels locked, while the robot made no forward
+    progress at all). The optional ``min_command_speed`` gate adds a second condition: the
+    env must actually be commanded to move (|cmd_xy| >= threshold) for the lift to be paid.
+    ``min_command_speed = 0.0`` (default) keeps the old behaviour for every other task.
+    Rollback: use mdp.foot_clearance_reward instead and delete this function.
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    in_air = contact_sensor.data.current_air_time[:, sensor_cfg.body_ids] > 0
+    foot_z_target_error = torch.square(asset.data.body_pos_w[:, asset_cfg.body_ids, 2] - target_height)
+    foot_velocity_tanh = torch.tanh(tanh_mult * torch.norm(asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2], dim=2))
+    cost = foot_z_target_error * foot_velocity_tanh
+    reward = torch.exp(-torch.sum(cost, dim=1) / std)
+    if min_command_speed > 0.0:
+        command = env.command_manager.get_command(command_name)
+        commanded = torch.linalg.norm(command[:, :2], dim=1) >= min_command_speed
+    else:
+        commanded = torch.ones_like(in_air[:, 0])
+    # all feet planted (rolling / standing): zero, no free lunch
+    # not commanded to move: zero as well - lifting in place is not progress
+    return torch.where(in_air.any(dim=1) & commanded, reward, torch.zeros_like(reward))
+
+
+def body_climb_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    min_command_speed: float = 0.15,
+    climb_speed_ref: float = 0.25,
+) -> torch.Tensor:
+    """Reward ASCENDING base height while the robot is commanded to move (2026-10-27 P0-1).
+
+    Why this term exists (measured on run ``2026-10-24_15-43-11_airy_A_stairs_only``):
+    the stairs curriculum cannot discriminate climbing from descending, and the only task
+    reward is ``track_lin_vel_xy`` - i.e. HORIZONTAL velocity. Descending manufactures
+    horizontal velocity for free (gravity, and the braked wheels act as brakes), while
+    climbing costs 40 kg x 9.81 x riser of potential energy per step and additionally
+    raises every penalty term (joint_torques / action_rate / joint_acc). Consequence:
+    descending is optimal, the terrain level plateaus exactly where ascending stops
+    working (level 5.16 = 0.153 m riser, stairs success 0.53, time_out 0.52) and the
+    recorded videos show "downstairs works, upstairs fails".
+
+    The reward is a dimensionless ascent rate: ``clamp(dz/dt, 0, climb_speed_ref) /
+    climb_speed_ref`` in [0, 1], gated on a real movement command (standing envs are not
+    paid) and capped at ``climb_speed_ref`` so bunny-hopping up cannot farm it without
+    bound. With weight 1.0 it is comparable in scale to ``track_lin_vel_xy`` (both are
+    ~O(1)/s), so it rebalances the reward instead of dominating it.
+    """
+    robot: RigidObject = env.scene["robot"]
+    base_z = robot.data.root_pos_w[:, 2]
+    prev_z = getattr(env, "_climb_prev_z", None)
+    if prev_z is None or prev_z.shape[0] != base_z.shape[0]:
+        prev_z = base_z.clone()
+        env._climb_prev_z = prev_z
+    dz = base_z - prev_z
+    prev_z[:] = base_z  # keep the running reference in place (no per-call allocation)
+    climb_speed = dz.clamp(min=0.0) / float(env.step_dt)
+    reward = (climb_speed / climb_speed_ref).clamp(max=1.0)
+    if min_command_speed > 0.0:
+        command = env.command_manager.get_command(command_name)
+        commanded = torch.linalg.norm(command[:, :2], dim=1) >= min_command_speed
+        reward = reward * commanded
+    return reward
+
+
+def body_climb_progress_peak(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    min_command_speed: float = 0.15,
+    climb_speed_ref: float = 0.25,
+) -> torch.Tensor:
+    """Reward ONLY a new episode-high base height (2026-10-28 P0-A, replaces the dt form).
+
+    Why the per-step ``dz`` form had to go (measured on run ``2026-10-27_23-15-44``):
+    it scored 0.295 of the full mark while ``Curriculum/stairs_updown/up_share`` stayed at
+    **0.0000 for 9424 iterations** - i.e. the robot bobbed its base up and down in place
+    (leg lifting, trotting) and collected the "climb" reward without ever ascending a
+    single step. A per-step reward cannot tell vibration from progress.
+
+    This version pays only for the NET new maximum: ``gain = clamp(z - peak_z, 0, ...)``
+    with ``peak_z`` = highest base height reached in the CURRENT episode (reset at spawn).
+    Bobbing now pays exactly 0 because the base never exceeds its own record; the only way
+    to earn it is to actually get higher up the stairs.
+
+    Scale: reward in [0, 1] per step, capped at ``climb_speed_ref`` (0.25 m/s of ascent).
+    Because only net gains are paid, the episode total equals ``climb_height /
+    (climb_speed_ref * dt)`` = 200 x climb_height, so a 2 m climb with weight 2.0 yields
+    ~0.4/s of episode reward - competitive with ``track_lin_vel_xy`` (1.07/s) but not
+    dominant. Rollback: swap the RewTerm back to ``mdp.body_climb_progress``.
+    """
+    robot: RigidObject = env.scene["robot"]
+    base_z = robot.data.root_pos_w[:, 2]
+    peak_z = getattr(env, "_climb_peak_z", None)
+    if peak_z is None or peak_z.shape[0] != base_z.shape[0]:
+        peak_z = base_z.clone()
+        env._climb_peak_z = peak_z
+    # a fresh episode restarts the record at the spawn height (spawn z differs per level)
+    just_reset = env.episode_length_buf <= 1
+    peak_z[just_reset] = base_z[just_reset]
+    gain = (base_z - peak_z).clamp(min=0.0)
+    torch.maximum(peak_z, base_z, out=peak_z)  # in place, no per-step allocation
+    climb_speed = gain / float(env.step_dt)
+    reward = (climb_speed / climb_speed_ref).clamp(max=1.0)
+    if min_command_speed > 0.0:
+        command = env.command_manager.get_command(command_name)
+        commanded = torch.linalg.norm(command[:, :2], dim=1) >= min_command_speed
+        reward = reward * commanded
+    return reward
 
 
 def feet_too_near(
